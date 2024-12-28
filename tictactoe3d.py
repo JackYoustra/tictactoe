@@ -9,7 +9,7 @@ from typing import List, Set, Optional, Tuple, Union, Protocol, runtime_checkabl
 from abc import ABC, abstractmethod
 import numpy as np
 import numpy.typing as npt
-from numba import cuda, uint64, int32, float32 # type: ignore
+from numba import cuda, uint64, int32, float32, njit, prange # type: ignore
 import math
 import time
 from rich.live import Live
@@ -548,6 +548,84 @@ def find_best_move_kernel(board_p1: uint64[:], board_p2: uint64[:],
             if shared_evals[i] > block_best_eval:
                 block_best_eval = shared_evals[i]
 
+@njit(nogil=True)
+def evaluate_position_cpu(board_p1_bits: npt.NDArray[np.uint64], 
+                        board_p2_bits: npt.NDArray[np.uint64],
+                        pattern_array: npt.NDArray[np.uint64],
+                        num_u64s: int32) -> int32:
+    """Numba-optimized position evaluation"""
+    # Check player 1 win
+    for i in range(pattern_array.shape[0]):
+        pattern_match = True
+        for j in range(num_u64s):
+            if (board_p1_bits[j] & pattern_array[i * num_u64s + j]) != pattern_array[i * num_u64s + j]:
+                pattern_match = False
+                break
+        if pattern_match:
+            return GameResult.WIN.value
+    
+    # Check player 2 win
+    for i in range(pattern_array.shape[0]):
+        pattern_match = True
+        for j in range(num_u64s):
+            if (board_p2_bits[j] & pattern_array[i * num_u64s + j]) != pattern_array[i * num_u64s + j]:
+                pattern_match = False
+                break
+        if pattern_match:
+            return GameResult.LOSS.value
+    
+    # Check for draw
+    is_full = True
+    for i in range(num_u64s):
+        if (board_p1_bits[i] | board_p2_bits[i]) != ~np.uint64(0):
+            is_full = False
+            break
+    
+    return GameResult.DRAW.value if is_full else GameResult.IN_PROGRESS.value
+
+@njit(nogil=True)
+def get_valid_moves_cpu(board_p1_bits: npt.NDArray[np.uint64],
+                       board_p2_bits: npt.NDArray[np.uint64],
+                       size: int32) -> List[Tuple[int32, int32, int32]]:
+    """Numba-optimized valid move generation"""
+    moves = []
+    total_positions = size * size * size
+    
+    for pos in range(total_positions):
+        array_idx = pos // 64
+        bit_idx = pos % 64
+        mask = np.uint64(1) << bit_idx
+        
+        if not ((board_p1_bits[array_idx] & mask) or (board_p2_bits[array_idx] & mask)):
+            x = pos % size
+            y = (pos // size) % size
+            z = pos // (size * size)
+            moves.append((x, y, z))
+    
+    return moves
+
+@njit(nogil=True)
+def evaluate_heuristic_cpu(board_p1_bits: npt.NDArray[np.uint64],
+                          board_p2_bits: npt.NDArray[np.uint64],
+                          pattern_array: npt.NDArray[np.uint64],
+                          num_u64s: int32,
+                          total_patterns: int32) -> float32:
+    """Numba-optimized heuristic evaluation"""
+    score = float32(0.0)
+    
+    for i in range(total_patterns):
+        p1_match = float32(0.0)
+        p2_match = float32(0.0)
+        
+        for j in range(num_u64s):
+            pattern_bits = pattern_array[i * num_u64s + j]
+            p1_match += float32(bin(board_p1_bits[j] & pattern_bits).count('1'))
+            p2_match += float32(bin(board_p2_bits[j] & pattern_bits).count('1'))
+        
+        score += (p1_match - p2_match) / float32(total_patterns)
+    
+    return score
+
 class TicTacToeEngine(ABC):
     """Abstract base class for TicTacToe engines"""
     
@@ -568,7 +646,7 @@ class TicTacToeEngine(ABC):
         pass
 
 class CPUEngine(TicTacToeEngine):
-    """Pure CPU-based engine using numpy"""
+    """Pure CPU-based engine using numpy and Numba"""
     name = "CPU Engine"
     
     def __init__(self, config: GameConfig):
@@ -580,53 +658,30 @@ class CPUEngine(TicTacToeEngine):
         generator = WinPatternGenerator(config)
         self.patterns = generator.generate_all_patterns()
         
-        # Convert patterns to numpy array for efficient operations
-        self.pattern_array = np.zeros((len(self.patterns), self.num_u64s), dtype=np.uint64)
+        # Convert patterns to flattened numpy array for Numba
+        self.pattern_array = np.zeros(len(self.patterns) * self.num_u64s, dtype=np.uint64)
         for i, pattern in enumerate(self.patterns):
-            self.pattern_array[i] = pattern.bits
+            self.pattern_array[i * self.num_u64s:(i + 1) * self.num_u64s] = pattern.bits
     
     def evaluate_position(self, board_p1: BitBoard, board_p2: BitBoard) -> GameResult:
-        """Evaluate current position using numpy operations"""
-        # Check for wins using vectorized operations
-        p1_bits = board_p1.bits
-        p2_bits = board_p2.bits
-        
-        # Check player 1 win
-        for pattern_bits in self.pattern_array:
-            if np.all((p1_bits & pattern_bits) == pattern_bits):
-                return GameResult.WIN
-        
-        # Check player 2 win
-        for pattern_bits in self.pattern_array:
-            if np.all((p2_bits & pattern_bits) == pattern_bits):
-                return GameResult.LOSS
-        
-        # Check for draw
-        if np.all((p1_bits | p2_bits) == ~np.uint64(0)):
-            return GameResult.DRAW
-        
-        return GameResult.IN_PROGRESS
+        """Evaluate current position using Numba-optimized function"""
+        result = evaluate_position_cpu(
+            board_p1.bits, board_p2.bits,
+            self.pattern_array, np.int32(self.num_u64s)
+        )
+        return GameResult(result)
     
     def get_valid_moves(self, board_p1: BitBoard, board_p2: BitBoard) -> List[Tuple[int, int, int]]:
-        """Get list of valid moves using numpy operations"""
-        moves = []
-        combined_bits = board_p1.bits | board_p2.bits
-        
-        # Use numpy to find empty positions
-        for z in range(self.size):
-            for y in range(self.size):
-                for x in range(self.size):
-                    pos = x + y * self.size + z * self.size * self.size
-                    array_idx, bit_idx = pos // 64, pos % 64
-                    if not (combined_bits[array_idx] & (np.uint64(1) << bit_idx)):
-                        moves.append((x, y, z))
-        
-        return moves
+        """Get valid moves using Numba-optimized function"""
+        return get_valid_moves_cpu(
+            board_p1.bits, board_p2.bits,
+            np.int32(self.size)
+        )
     
     def minimax(self, board_p1: BitBoard, board_p2: BitBoard, depth: int,
                 alpha: float = float('-inf'), beta: float = float('inf'),
                 maximizing: bool = True) -> Tuple[float, Optional[Tuple[int, int, int]]]:
-        """Pure CPU minimax implementation"""
+        """CPU minimax with Numba-optimized evaluation"""
         result = self.evaluate_position(board_p1, board_p2)
         
         if result == GameResult.WIN:
@@ -636,16 +691,13 @@ class CPUEngine(TicTacToeEngine):
         elif result == GameResult.DRAW:
             return 0.0, None
         elif depth == 0:
-            # Simple heuristic based on pattern matching
-            score = 0.0
-            total_patterns = len(self.patterns)
-            
-            for pattern_bits in self.pattern_array:
-                p1_match = np.sum(np.bitwise_and(board_p1.bits, pattern_bits))
-                p2_match = np.sum(np.bitwise_and(board_p2.bits, pattern_bits))
-                score += (p1_match - p2_match) / total_patterns
-            
-            return score, None
+            # Use Numba-optimized heuristic
+            score = evaluate_heuristic_cpu(
+                board_p1.bits, board_p2.bits,
+                self.pattern_array, np.int32(self.num_u64s),
+                np.int32(len(self.patterns))
+            )
+            return float(score), None
         
         moves = self.get_valid_moves(board_p1, board_p2)
         if not moves:
@@ -654,6 +706,10 @@ class CPUEngine(TicTacToeEngine):
         # Create reusable BitBoard objects
         temp_board = BitBoard(self.config)
         best_move = None
+        
+        # Simple move ordering heuristic - prioritize center positions
+        mid = self.size // 2
+        moves.sort(key=lambda m: -(abs(m[0] - mid) + abs(m[1] - mid) + abs(m[2] - mid)))
         
         if maximizing:
             max_eval = float('-inf')
